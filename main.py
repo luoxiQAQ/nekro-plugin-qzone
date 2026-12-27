@@ -47,9 +47,59 @@ async def _get_single_post(
     return posts[0]
 
 
+def _is_plugin_enabled() -> bool:
+    return bool(getattr(plugin, "is_enabled", True))
+
+
+async def _start_schedulers() -> None:
+    global auto_publish, auto_comment, auto_forward_reply
+
+    if service is None or sender is None:
+        return
+
+    if auto_publish is None and (
+        cfg.trigger.publish_cron.strip() or cfg.trigger.publish_interval_days > 0
+    ):
+        auto_publish = AutoPublish(
+            cfg, service, sender, is_enabled=_is_plugin_enabled
+        )
+        auto_publish.start()
+
+    if auto_comment is None and (
+        cfg.trigger.comment_cron.strip() or cfg.trigger.comment_interval_days > 0
+    ):
+        auto_comment = AutoComment(
+            cfg, service, sender, is_enabled=_is_plugin_enabled
+        )
+        auto_comment.start()
+
+    if auto_forward_reply is None and cfg.trigger.forward_reply_enabled:
+        auto_forward_reply = AutoForwardReply(
+            cfg, service, sender, is_enabled=_is_plugin_enabled
+        )
+        auto_forward_reply.start()
+
+
+async def _stop_schedulers() -> None:
+    global auto_publish, auto_comment, auto_forward_reply
+
+    if auto_publish is not None:
+        await auto_publish.terminate()
+        auto_publish = None
+    if auto_comment is not None:
+        await auto_comment.terminate()
+        auto_comment = None
+    if auto_forward_reply is not None:
+        await auto_forward_reply.terminate()
+        auto_forward_reply = None
+
+
+_HAS_LIFECYCLE_HOOKS = hasattr(plugin, "on_enabled") and hasattr(plugin, "on_disabled")
+
+
 @plugin.mount_init_method()
 async def init_plugin() -> None:
-    global db, llm, sender, service, auto_publish, auto_comment, auto_forward_reply
+    global db, llm, sender, service
 
     registry = AccountRegistry(cfg)
     db = PostDB(cfg)
@@ -59,21 +109,10 @@ async def init_plugin() -> None:
 
     await db.initialize()
 
-    if not auto_publish and (
-        cfg.trigger.publish_cron.strip() or cfg.trigger.publish_interval_days > 0
-    ):
-        auto_publish = AutoPublish(cfg, service, sender)
-        auto_publish.start()
-
-    if not auto_comment and (
-        cfg.trigger.comment_cron.strip() or cfg.trigger.comment_interval_days > 0
-    ):
-        auto_comment = AutoComment(cfg, service, sender)
-        auto_comment.start()
-
-    if not auto_forward_reply and cfg.trigger.forward_reply_enabled:
-        auto_forward_reply = AutoForwardReply(cfg, service, sender)
-        auto_forward_reply.start()
+    # 新版 NA 会在 init_method 之后才设置 is_enabled 并仅在启用时触发 on_enabled 回调；
+    # 无生命周期回调的老版本 NA 回退为初始化时按当前启用状态启动。
+    if not _HAS_LIFECYCLE_HOOKS and _is_plugin_enabled():
+        await _start_schedulers()
 
     accounts = list_accounts()
     if accounts and (accounts[0].id or accounts[0].qq):
@@ -82,14 +121,20 @@ async def init_plugin() -> None:
         logger.info("QQ空间插件初始化完成（未检测到多账号配置，按单账号模式运行）")
 
 
+if _HAS_LIFECYCLE_HOOKS:
+
+    @plugin.on_enabled()
+    async def on_plugin_enabled() -> None:
+        await _start_schedulers()
+
+    @plugin.on_disabled()
+    async def on_plugin_disabled() -> None:
+        await _stop_schedulers()
+
+
 @plugin.mount_cleanup_method()
 async def cleanup_plugin() -> None:
-    if auto_publish:
-        await auto_publish.terminate()
-    if auto_comment:
-        await auto_comment.terminate()
-    if auto_forward_reply:
-        await auto_forward_reply.terminate()
+    await _stop_schedulers()
     if service:
         await service.accounts.close()
     logger.info("QQ空间插件资源已释放")

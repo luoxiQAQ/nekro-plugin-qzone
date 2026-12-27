@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import random
 import re
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -40,6 +41,7 @@ class AutoRandomScheduleTask:
         timezone: ZoneInfo,
         offset_seconds: int,
         interval_days: float = 0,
+        is_enabled: Callable[[], bool] | None = None,
     ):
         self.job_name = job_name
         self.cron_expr = cron_expr
@@ -47,6 +49,7 @@ class AutoRandomScheduleTask:
         self.timezone = timezone
         self.offset_seconds = offset_seconds
         self.interval_days = interval_days
+        self._is_enabled = is_enabled
         self._task: asyncio.Task | None = None
         self._terminated = False
 
@@ -114,6 +117,9 @@ class AutoRandomScheduleTask:
                 break
 
             window_start += interval
+            if self._is_enabled is not None and not self._is_enabled():
+                logger.debug(f"[{self.job_name}] 插件已禁用，跳过本次执行")
+                continue
             try:
                 await self.do_task()
             except Exception as e:
@@ -159,6 +165,9 @@ class AutoRandomScheduleTask:
                 break
 
             last_base = base
+            if self._is_enabled is not None and not self._is_enabled():
+                logger.debug(f"[{self.job_name}] 插件已禁用，跳过本次执行")
+                continue
             try:
                 await self.do_task()
             except Exception as e:
@@ -173,8 +182,14 @@ class AutoRandomScheduleTask:
         if self._terminated:
             return
         self._terminated = True
-        if self._task:
-            self._task.cancel()
+        task = self._task
+        self._task = None
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
         logger.info(f"[{self.job_name}] 已停止")
 
 
@@ -184,6 +199,7 @@ class AutoPublish(AutoRandomScheduleTask):
         config: PluginConfig,
         service: PostService,
         sender: Sender,
+        is_enabled: Callable[[], bool] | None = None,
     ):
         super().__init__(
             "AutoPublish",
@@ -191,6 +207,7 @@ class AutoPublish(AutoRandomScheduleTask):
             config.timezone,
             config.trigger.publish_offset,
             config.trigger.publish_interval_days,
+            is_enabled=is_enabled,
         )
         self.cfg = config
         self.service = service
@@ -308,6 +325,7 @@ class AutoComment(AutoRandomScheduleTask):
         config: PluginConfig,
         service: PostService,
         sender: Sender,
+        is_enabled: Callable[[], bool] | None = None,
     ):
         super().__init__(
             "AutoComment",
@@ -315,6 +333,7 @@ class AutoComment(AutoRandomScheduleTask):
             config.timezone,
             config.trigger.comment_offset,
             config.trigger.comment_interval_days,
+            is_enabled=is_enabled,
         )
         self.cfg = config
         self.service = service
@@ -381,11 +400,13 @@ class AutoForwardReply:
         config: PluginConfig,
         service: PostService,
         sender: Sender,
+        is_enabled: Callable[[], bool] | None = None,
     ):
         self.job_name = "AutoForwardReply"
         self.cfg = config
         self.service = service
         self.sender = sender
+        self._is_enabled = is_enabled
         self._task: asyncio.Task | None = None
         self._terminated = False
 
@@ -404,6 +425,9 @@ class AutoForwardReply:
                 break
             if self._terminated:
                 break
+            if self._is_enabled is not None and not self._is_enabled():
+                logger.debug(f"[{self.job_name}] 插件已禁用，跳过本次执行")
+                continue
             try:
                 await self.do_task()
             except Exception as e:
@@ -460,6 +484,12 @@ class AutoForwardReply:
         if self._terminated:
             return
         self._terminated = True
-        if self._task:
-            self._task.cancel()
+        task = self._task
+        self._task = None
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
         logger.info(f"[{self.job_name}] 已停止")
